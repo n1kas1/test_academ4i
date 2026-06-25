@@ -112,8 +112,8 @@ class Settings(BaseSettings):
     # Вес режимов — сколько кредитов списывается за одно решение.
     standard_cost: int = 3      # кредитов за одно решение (1 задача = 3 кредита); solver роутится по free_mode_solver (default Gemini)
     premium_cost: int = 10      # Sonnet 4.6 + extended thinking (vision) — пока не используется, ratio пересчитаем при возврате премиума
-    # Бонус новому юзеру при создании. В freemium-модели 0: каждому даётся 5/день
-    # бесплатно (free_daily_cap), дальше платно — без разового бонуса сверху.
+    # Бонус новому юзеру при создании. В freemium-модели 0: каждому даётся
+    # free_weekly_cap бесплатно в неделю, дальше платно — без разового бонуса.
     # Можно вернуть бонус через .env (TRIAL_CREDITS=5), напр. для промо-акции.
     trial_credits: int = 0
 
@@ -121,13 +121,13 @@ class Settings(BaseSettings):
     # Включи `free_mode=True` чтобы выключить весь paywall: фото/текст идут сразу
     # в DeepSeek, без выбора режима, без списания кредитов, без покупок в меню.
     # `free_mode=False` → credit-pricing активен (выбор режима, списания, пакеты).
-    # Daily cap per user (Redis-based, UTC-сутки) — защита от абьюза без paywall.
+    # Free cap per user (Redis-based, ISO-неделя МСК) — защита от абьюза без paywall.
     free_mode: bool = True
-    free_daily_cap: int = 5   # бесплатных решений/сутки (freemium). Дальше — paywall (если включён тумблер).
+    free_weekly_cap: int = 5   # бесплатных решений в НЕДЕЛЮ (ISO-неделя МСК, сброс понедельник 00:00). Дальше — paywall (если тумблер включён).
     # Freemium-тумблер: при free_mode=True и free_paywall_enabled=True исчерпание
-    # дневного лимита (free_daily_cap) НЕ блокирует юзера, а показывает paywall —
-    # дальше решаем за кредиты (1 кредит = 1 задача). False (дефолт) → промо-режим
-    # как раньше («приходи завтра»). Управляется через .env без отката кода.
+    # недельного лимита (free_weekly_cap) НЕ блокирует юзера, а показывает paywall —
+    # дальше решаем за кредиты (1 задача = standard_cost кредитов). False (дефолт) →
+    # промо-режим как раньше («приходи позже»). Управляется через .env без отката кода.
     free_paywall_enabled: bool = False
     # Принимаем только математику/физику. Haiku-гейт классифицирует входящий текст
     # (для фото — после OCR). Используем settings.ocr_model (Haiku).

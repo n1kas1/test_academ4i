@@ -10,8 +10,9 @@ from app.ratelimit import (
     consume_credits,
     get_credit_status,
     decide_free_billing,
+    _free_cap_key,
     BILLING_ADMIN,
-    BILLING_FREE_DAILY,
+    BILLING_FREE,
     BILLING_CREDIT,
     BILLING_PAYWALL,
     BILLING_LIMIT,
@@ -45,15 +46,29 @@ def test_costs_and_trial():
 
 
 def test_freemium_defaults():
-    """Дефолты freemium: 5/день бесплатно; paywall выключен (включается через .env).
+    """Дефолты freemium: 5 задач/НЕДЕЛЮ бесплатно; paywall выключен (включается через .env).
 
     Защита от регрессии HIGH-finding: раньше дефолт cap=30 + отсутствие override
-    в .env давали 30 бесплатных вместо 5.
+    в .env давали 30 бесплатных вместо нужного лимита.
     """
-    assert settings.free_daily_cap == 5
+    assert settings.free_weekly_cap == 5
     assert settings.free_paywall_enabled is False
     # каждый пакет кратен цене задачи → баланс всегда целое число задач
     assert all(p.credits % settings.standard_cost == 0 for p in CREDIT_PACKAGES)
+
+
+def test_free_cap_key_is_weekly_msk():
+    """Ключ квоты — бакет по ISO-неделе МСК: один и тот же в пределах недели,
+    разный между неделями, сброс на границе понедельника."""
+    from datetime import datetime, timezone, timedelta
+    MSK = timezone(timedelta(hours=3))
+    mon = datetime(2026, 6, 22, 0, 0, tzinfo=MSK)   # понедельник, ISO 2026-W26
+    sun = datetime(2026, 6, 28, 23, 59, tzinfo=MSK)  # воскресенье той же недели
+    next_mon = datetime(2026, 6, 29, 0, 0, tzinfo=MSK)  # следующий понедельник, W27
+    assert _free_cap_key(42, now=mon) == _free_cap_key(42, now=sun)   # одна неделя → один ключ
+    assert _free_cap_key(42, now=mon) != _free_cap_key(42, now=next_mon)  # новая неделя → сброс
+    assert _free_cap_key(1, now=mon) != _free_cap_key(2, now=mon)     # ключ пер-юзер
+    assert "W26" in _free_cap_key(42, now=mon)
 
 
 # ─────────────────────── CreditStatus ───────────────────────
@@ -81,10 +96,10 @@ def test_billing_admin_always_admin():
 def test_billing_under_cap_is_free():
     out = decide_free_billing(used=0, cap=5, credits=0,
                               paywall_enabled=True, is_admin=False, cost=1)
-    assert out == BILLING_FREE_DAILY
+    assert out == BILLING_FREE
     # 4 < 5 — последняя бесплатная.
     assert decide_free_billing(used=4, cap=5, credits=0,
-                               paywall_enabled=True, is_admin=False, cost=1) == BILLING_FREE_DAILY
+                               paywall_enabled=True, is_admin=False, cost=1) == BILLING_FREE
 
 
 def test_billing_at_cap_with_credits_charges():
@@ -118,7 +133,7 @@ def test_billing_paywall_disabled_is_limit():
 def test_billing_paywall_disabled_under_cap_still_free():
     out = decide_free_billing(used=2, cap=5, credits=0,
                               paywall_enabled=False, is_admin=False, cost=1)
-    assert out == BILLING_FREE_DAILY
+    assert out == BILLING_FREE
 
 
 # ─────────────────────── consume_credits ───────────────────────
@@ -209,7 +224,7 @@ def test_handler_caption_free_mode(monkeypatch):
     class _S:
         is_admin = False
         credits = 0
-    cap = H._caption(_S(), "standard", 0, BILLING_FREE_DAILY)
+    cap = H._caption(_S(), "standard", 0, BILLING_FREE)
     assert "бесплатно" in cap.lower()
     class _Adm:
         is_admin = True

@@ -53,14 +53,13 @@ from app.bot.messages import (
     MSG_ADMIN_HELP,
     MSG_ADMIN_WELCOME,
     MSG_BUY_CREDITS_PROMPT,
-    MSG_DAILY_CAP_REACHED,
+    MSG_FREE_CAP_REACHED,
     MSG_DEMO_CAPTION,
     MSG_ERROR,
     MSG_HELP_CREDITS,
     MSG_HELP_FREE,
     MSG_INFLIGHT,
     MSG_NOT_MATH,
-    MSG_OCR_FAILED_FREE,
     MSG_OCR_FAILED_STANDARD,
     MSG_PROCESSING,
     MSG_START_CREDITS,
@@ -81,16 +80,16 @@ from app.ratelimit import (
     CreditStatus,
     BILLING_ADMIN,
     BILLING_CREDIT,
-    BILLING_FREE_DAILY,
+    BILLING_FREE,
     BILLING_LIMIT,
     BILLING_PAYWALL,
-    bump_daily_used,
-    check_daily_cap,
+    bump_free_used,
+    check_free_cap,
     check_rate_limit,
     consume_credits,
     decide_free_billing,
     get_credit_status,
-    get_daily_used,
+    get_free_used,
     get_or_create_user,
     is_admin,
     release_inflight,
@@ -198,7 +197,7 @@ async def _send_balance(message: Message):
     )
     if settings.free_mode:
         adm = is_admin(user.username)
-        used = 0 if adm else await get_daily_used(user.id)
+        used = 0 if adm else await get_free_used(user.id)
         credits = 0
         if settings.free_paywall_enabled and not adm:
             st = await get_credit_status(user.id, username=user.username)
@@ -362,7 +361,7 @@ def _caption(status, mode: str, cost: int, billing: str) -> str:
             return f"✅ Готово · списана 1 задача. Осталось в запасе: {left // settings.standard_cost} задач"
         # Legacy credit-mode: кредиты + режим (премиум не делится на задачи нацело).
         return f"✅ Готово · {_mode_label(mode)} (−{cost}). Кредитов осталось: {left}"
-    # BILLING_FREE_DAILY (в т.ч. промо free-mode без paywall)
+    # BILLING_FREE (в т.ч. промо free-mode без paywall)
     return "✅ Готово · ✨ бесплатно"
 
 
@@ -375,7 +374,7 @@ async def _gate_free_solve(message: Message, user):
     уже отправлен отказ (вызывающий должен просто выйти).
     """
     adm = is_admin(user.username)
-    ok, used = await check_daily_cap(user.id, settings.free_daily_cap, username=user.username)
+    ok, used = await check_free_cap(user.id, settings.free_weekly_cap, username=user.username)
     cost = settings.standard_cost
     credits = 0
     if not adm and not ok:
@@ -383,11 +382,11 @@ async def _gate_free_solve(message: Message, user):
         st = await get_credit_status(user.id, username=user.username)
         credits = st.credits
     billing = decide_free_billing(
-        used=used, cap=settings.free_daily_cap, credits=credits,
+        used=used, cap=settings.free_weekly_cap, credits=credits,
         paywall_enabled=settings.free_paywall_enabled, is_admin=adm, cost=cost,
     )
     if billing == BILLING_LIMIT:
-        await message.answer(MSG_DAILY_CAP_REACHED)
+        await message.answer(MSG_FREE_CAP_REACHED)
         return None
     if billing == BILLING_PAYWALL:
         log_event(user.id, "paywall_shown")
@@ -400,7 +399,7 @@ async def _gate_free_solve(message: Message, user):
 async def _charge_after_success(user, billing: str, cost: int) -> None:
     """Списать «стоимость» одного успешного решения по выбранному биллингу.
 
-    credit → списываем кредиты; free_daily → бампаем дневной счётчик;
+    credit → списываем кредиты; free → бампаем недельный счётчик;
     admin → ничего. Вызывается ТОЛЬКО после успешной доставки.
 
     НИКОГДА не бросает наружу: решение уже доставлено, и сбой списания не должен
@@ -415,8 +414,8 @@ async def _charge_after_success(user, billing: str, cost: int) -> None:
                     f"charge desync: delivered but consume_credits=False "
                     f"user={user.id} cost={cost} (баланс упал между гейтом и списанием)"
                 )
-        elif billing == BILLING_FREE_DAILY:
-            await bump_daily_used(user.id, username=user.username)
+        elif billing == BILLING_FREE:
+            await bump_free_used(user.id, username=user.username)
     except Exception as e:
         logger.warning(
             f"_charge_after_success failed (non-fatal, solve delivered) "
@@ -431,7 +430,7 @@ async def _run_solve(
     """Скачать, решить выбранным режимом, доставить, списать по billing.
 
     Списание — только после успешной доставки. needs_choice/ocr_failed не списывают.
-    `billing` — один из BILLING_* (credit→кредиты, free_daily→дневной счётчик, admin→ничего).
+    `billing` — один из BILLING_* (credit→кредиты, free→недельный счётчик, admin→ничего).
     """
     try:
         image_bytes = await _download_image(bot, file_id, is_pdf)
@@ -468,14 +467,12 @@ async def _run_solve(
             )
             return
 
-        # OCR не распознал условие → ничего не списываем. В free-mode нет режимов/
-        # премиума — показываем текст без предложения несуществующих кнопок.
+        # Standard не смог распознать условие → кредиты не списываем.
         if result.get("ocr_failed"):
-            ocr_msg = MSG_OCR_FAILED_FREE if settings.free_mode else MSG_OCR_FAILED_STANDARD
             try:
-                await processing_msg.edit_text(ocr_msg)
+                await processing_msg.edit_text(MSG_OCR_FAILED_STANDARD)
             except Exception:
-                await bot.send_message(chat_id, ocr_msg)
+                await bot.send_message(chat_id, MSG_OCR_FAILED_STANDARD)
             return
 
         await _send_solution_result(
@@ -488,7 +485,7 @@ async def _run_solve(
         log_event(user.id, "solve")
 
     except _LLM_TIMEOUT_EXCS as e:
-        # Кредиты/daily_used не списываем — провайдер не ответил, юзер не виноват.
+        # Кредиты/free_used не списываем — провайдер не ответил, юзер не виноват.
         logger.warning(
             f"LLM timeout for user {user.id} (@{user.username}): "
             f"{type(e).__name__}: {e}"

@@ -39,50 +39,55 @@ async def check_rate_limit(telegram_id: int) -> bool:
     return True
 
 
-# === Daily cap (free-mode защита от абьюза, UTC-сутки) ===
-
-def _daily_cap_key(telegram_id: int) -> str:
-    # Ключ по МСК-суткам: для москвичей "новый день" = 00:00 МСК.
-    now = datetime.now(MSK)
-    return f"dailycap:{telegram_id}:{now:%Y%m%d}"
+# === Free cap (free-mode защита от абьюза; период — ISO-неделя в МСК) ===
+# Квота сбрасывается в понедельник 00:00 МСК (граница ISO-недели). Каждая неделя —
+# свой Redis-ключ, поэтому корректность не зависит от TTL (TTL только чистит память).
+_FREE_CAP_TTL_SEC = 8 * 24 * 3600  # чуть больше недели — бакет переживает свою ISO-неделю + запас
 
 
-async def get_daily_used(telegram_id: int) -> int:
-    """Сколько решений юзер уже использовал в UTC-сутках. Read-only."""
-    raw = await get_redis().get(_daily_cap_key(telegram_id))
+def _free_cap_key(telegram_id: int, now: Optional[datetime] = None) -> str:
+    # Ключ по ISO-неделе в МСК. `now` — для тестируемости (по умолчанию текущее МСК).
+    now = now or datetime.now(MSK)
+    iso = now.isocalendar()  # (ISO-year, ISO-week, weekday); ISO-year ≠ календарный у границ
+    return f"freecap:{telegram_id}:{iso[0]}W{iso[1]:02d}"
+
+
+async def get_free_used(telegram_id: int) -> int:
+    """Сколько решений юзер использовал за текущую ISO-неделю (МСК). Read-only."""
+    raw = await get_redis().get(_free_cap_key(telegram_id))
     return int(raw or 0)
 
 
-async def check_daily_cap(telegram_id: int, cap: int, username: Optional[str] = None) -> tuple[bool, int]:
-    """Проверить можно ли ещё решить сегодня (БЕЗ инкремента).
+async def check_free_cap(telegram_id: int, cap: int, username: Optional[str] = None) -> tuple[bool, int]:
+    """Проверить можно ли ещё решить на этой неделе (БЕЗ инкремента).
 
-    Возвращает (ok, used). Админ → (True, 0). Инкремент — `bump_daily_used` после
+    Возвращает (ok, used). Админ → (True, 0). Инкремент — `bump_free_used` после
     успешной доставки (как consume_credits).
     """
     if is_admin(username):
         return True, 0
-    used = await get_daily_used(telegram_id)
+    used = await get_free_used(telegram_id)
     return (used < cap), used
 
 
-async def bump_daily_used(telegram_id: int, username: Optional[str] = None) -> int:
-    """Инкрементировать дневной счётчик. Вызывать после успешного solve."""
+async def bump_free_used(telegram_id: int, username: Optional[str] = None) -> int:
+    """Инкрементировать недельный счётчик. Вызывать после успешного solve."""
     if is_admin(username):
         return 0
     redis = get_redis()
-    key = _daily_cap_key(telegram_id)
+    key = _free_cap_key(telegram_id)
     n = await redis.incr(key)
     if n == 1:
-        await redis.expire(key, 26 * 3600)  # TTL чуть больше суток
+        await redis.expire(key, _FREE_CAP_TTL_SEC)
     return n
 
 
 # Исходы биллинга одного решения в free-mode (как тратить «за что считать»):
-BILLING_ADMIN = "admin"          # админ — безлимит, ничего не списываем
-BILLING_FREE_DAILY = "free_daily"  # в пределах дневного лимита — бесплатно (bump счётчика)
-BILLING_CREDIT = "credit"        # лимит исчерпан, есть кредиты — списываем 1 кредит
-BILLING_PAYWALL = "paywall"      # лимит исчерпан, кредитов нет — показать покупку
-BILLING_LIMIT = "limit"          # лимит исчерпан, paywall выключен — «приходи завтра»
+BILLING_ADMIN = "admin"     # админ — безлимит, ничего не списываем
+BILLING_FREE = "free"       # в пределах недельного лимита — бесплатно (bump счётчика)
+BILLING_CREDIT = "credit"   # лимит исчерпан, есть кредиты — списываем за задачу
+BILLING_PAYWALL = "paywall" # лимит исчерпан, кредитов нет — показать покупку
+BILLING_LIMIT = "limit"     # лимит исчерпан, paywall выключен — «приходи позже»
 
 
 def decide_free_billing(
@@ -97,16 +102,16 @@ def decide_free_billing(
     """Чистое решение: как тарифицировать ОЧЕРЕДНОЕ решение в free-mode.
 
     Без I/O — вся логика freemium в одном тестируемом месте. Возвращает один из
-    BILLING_* . `used` — сколько решений уже сделано сегодня (до текущего),
-    `cap` — дневной бесплатный лимит, `cost` — цена платного решения в кредитах.
+    BILLING_* . `used` — сколько решений уже сделано за период (до текущего),
+    `cap` — бесплатный лимит на период, `cost` — цена платного решения в кредитах.
     """
     if is_admin:
         return BILLING_ADMIN
     if used < cap:
-        return BILLING_FREE_DAILY
-    # Дневной бесплатный лимит исчерпан.
+        return BILLING_FREE
+    # Бесплатный лимит периода исчерпан.
     if not paywall_enabled:
-        return BILLING_LIMIT          # промо-режим: блокируем до завтра
+        return BILLING_LIMIT          # промо-режим: блокируем до сброса лимита
     if credits >= cost:
         return BILLING_CREDIT         # есть кредиты — решаем платно
     return BILLING_PAYWALL            # кредитов нет — предлагаем купить
