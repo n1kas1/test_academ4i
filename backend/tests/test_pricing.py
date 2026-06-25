@@ -25,17 +25,34 @@ def test_package_catalog():
     assert len(CREDIT_PACKAGES) == 5
     by_key = {p.key: (p.credits, p.stars) for p in CREDIT_PACKAGES}
     assert by_key == {
-        "p5":   (15,  59),
-        "p15":  (45,  149),
-        "p40":  (120, 349),
-        "p100": (300, 749),
-        "p300": (900, 1990),
+        "p5":   (15,  15),
+        "p15":  (45,  39),
+        "p40":  (120, 89),
+        "p100": (300, 199),
+        "p300": (900, 499),
     }
     # payload-мапа полная и уникальная
     assert len(PACKAGES_BY_PAYLOAD) == 5
     assert all(p.payload in PACKAGES_BY_PAYLOAD for p in CREDIT_PACKAGES)
     # credits каждого пакета кратны цене задачи (3) → баланс всегда целые задачи
     assert all(p.credits % settings.standard_cost == 0 for p in CREDIT_PACKAGES)
+
+
+def test_packages_volume_discount():
+    """Опт выгоднее розницы: ⭐/задача строго падает с размером пакета, и каждый
+    крупный пакет дешевле, чем набрать то же число задач базовым пакетом (5 задач)."""
+    cost = settings.standard_cost
+    packs = sorted(CREDIT_PACKAGES, key=lambda p: p.credits)
+    per_task = [p.stars / (p.credits // cost) for p in packs]
+    # строго убывающая цена за задачу
+    assert all(a > b for a, b in zip(per_task, per_task[1:])), per_task
+    base = packs[0]  # «5 задач»
+    base_tasks = base.credits // cost
+    base_rate = base.stars / base_tasks
+    for p in packs[1:]:
+        tasks = p.credits // cost
+        # дешевле, чем то же кол-во задач базовым пакетом по его цене за задачу
+        assert p.stars < base_rate * tasks, (p.title, p.stars, base_rate * tasks)
 
 
 def test_costs_and_trial():

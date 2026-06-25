@@ -167,11 +167,11 @@ class CreditPackage:
 # Пакеты: title — сколько ЗАДАЧ получает юзер, credits = задачи × standard_cost (3).
 # Цена в Stars фиксирована (одобрена пользователем); кредиты — внутренняя единица.
 CREDIT_PACKAGES: list[CreditPackage] = [
-    CreditPackage("p5",   "5 задач",   15,  59,   "academ4i_credits_p5"),
-    CreditPackage("p15",  "15 задач",  45,  149,  "academ4i_credits_p15"),
-    CreditPackage("p40",  "40 задач",  120, 349,  "academ4i_credits_p40"),
-    CreditPackage("p100", "100 задач", 300, 749,  "academ4i_credits_p100"),
-    CreditPackage("p300", "300 задач", 900, 1990, "academ4i_credits_p300"),
+    CreditPackage("p5",   "5 задач",   15,  15,   "academ4i_credits_p5"),
+    CreditPackage("p15",  "15 задач",  45,  39,   "academ4i_credits_p15"),
+    CreditPackage("p40",  "40 задач",  120, 89,   "academ4i_credits_p40"),
+    CreditPackage("p100", "100 задач", 300, 199,  "academ4i_credits_p100"),
+    CreditPackage("p300", "300 задач", 900, 499,  "academ4i_credits_p300"),
 ]
 
 PACKAGES_BY_PAYLOAD: dict[str, CreditPackage] = {p.payload: p for p in CREDIT_PACKAGES}
