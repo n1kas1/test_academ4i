@@ -5,7 +5,17 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.config import settings, CREDIT_PACKAGES, PACKAGES_BY_PAYLOAD
-from app.ratelimit import CreditStatus, consume_credits, get_credit_status
+from app.ratelimit import (
+    CreditStatus,
+    consume_credits,
+    get_credit_status,
+    decide_free_billing,
+    BILLING_ADMIN,
+    BILLING_FREE_DAILY,
+    BILLING_CREDIT,
+    BILLING_PAYWALL,
+    BILLING_LIMIT,
+)
 
 
 # ─────────────────────── каталог пакетов / конфиг ───────────────────────
@@ -14,21 +24,36 @@ def test_package_catalog():
     assert len(CREDIT_PACKAGES) == 5
     by_key = {p.key: (p.credits, p.stars) for p in CREDIT_PACKAGES}
     assert by_key == {
-        "sok": (10, 79),
-        "mini": (25, 149),
-        "standard": (75, 399),
-        "large": (200, 899),
-        "mega": (500, 1990),
+        "p5":   (15,  59),
+        "p15":  (45,  149),
+        "p40":  (120, 349),
+        "p100": (300, 749),
+        "p300": (900, 1990),
     }
     # payload-мапа полная и уникальная
     assert len(PACKAGES_BY_PAYLOAD) == 5
     assert all(p.payload in PACKAGES_BY_PAYLOAD for p in CREDIT_PACKAGES)
+    # credits каждого пакета кратны цене задачи (3) → баланс всегда целые задачи
+    assert all(p.credits % settings.standard_cost == 0 for p in CREDIT_PACKAGES)
 
 
 def test_costs_and_trial():
-    assert settings.standard_cost == 1
+    assert settings.standard_cost == 3  # 1 задача = 3 кредита
     assert settings.premium_cost == 10
-    assert settings.trial_credits == 5
+    # freemium: бонусных trial-кредитов нет (у всех 5/день бесплатно)
+    assert settings.trial_credits == 0
+
+
+def test_freemium_defaults():
+    """Дефолты freemium: 5/день бесплатно; paywall выключен (включается через .env).
+
+    Защита от регрессии HIGH-finding: раньше дефолт cap=30 + отсутствие override
+    в .env давали 30 бесплатных вместо 5.
+    """
+    assert settings.free_daily_cap == 5
+    assert settings.free_paywall_enabled is False
+    # каждый пакет кратен цене задачи → баланс всегда целое число задач
+    assert all(p.credits % settings.standard_cost == 0 for p in CREDIT_PACKAGES)
 
 
 # ─────────────────────── CreditStatus ───────────────────────
@@ -42,6 +67,58 @@ def test_can_afford():
 
 def test_admin_can_afford_anything():
     assert CreditStatus(is_admin=True).can_afford(10_000)
+
+
+# ─────────────────────── decide_free_billing (freemium ядро) ───────────
+
+def test_billing_admin_always_admin():
+    # Админ обходит всё — даже при исчерпанном лимите и без кредитов.
+    out = decide_free_billing(used=99, cap=5, credits=0,
+                              paywall_enabled=True, is_admin=True, cost=1)
+    assert out == BILLING_ADMIN
+
+
+def test_billing_under_cap_is_free():
+    out = decide_free_billing(used=0, cap=5, credits=0,
+                              paywall_enabled=True, is_admin=False, cost=1)
+    assert out == BILLING_FREE_DAILY
+    # 4 < 5 — последняя бесплатная.
+    assert decide_free_billing(used=4, cap=5, credits=0,
+                               paywall_enabled=True, is_admin=False, cost=1) == BILLING_FREE_DAILY
+
+
+def test_billing_at_cap_with_credits_charges():
+    # used == cap → лимит исчерпан; есть кредиты → платно.
+    out = decide_free_billing(used=5, cap=5, credits=3,
+                              paywall_enabled=True, is_admin=False, cost=1)
+    assert out == BILLING_CREDIT
+
+
+def test_billing_at_cap_without_credits_paywall():
+    out = decide_free_billing(used=5, cap=5, credits=0,
+                              paywall_enabled=True, is_admin=False, cost=1)
+    assert out == BILLING_PAYWALL
+
+
+def test_billing_insufficient_credits_paywall():
+    # Кредитов меньше цены — на покупку.
+    out = decide_free_billing(used=10, cap=5, credits=1,
+                              paywall_enabled=True, is_admin=False, cost=10)
+    assert out == BILLING_PAYWALL
+
+
+def test_billing_paywall_disabled_is_limit():
+    # Тумблер выключен (промо): исчерпан лимит → «приходи завтра»,
+    # кредиты игнорируются.
+    out = decide_free_billing(used=5, cap=5, credits=100,
+                              paywall_enabled=False, is_admin=False, cost=1)
+    assert out == BILLING_LIMIT
+
+
+def test_billing_paywall_disabled_under_cap_still_free():
+    out = decide_free_billing(used=2, cap=5, credits=0,
+                              paywall_enabled=False, is_admin=False, cost=1)
+    assert out == BILLING_FREE_DAILY
 
 
 # ─────────────────────── consume_credits ───────────────────────
@@ -112,14 +189,14 @@ def test_handler_mode_cost_and_caption(monkeypatch):
     from app.config import settings
     # Тест credit-mode caption: явно выключаем free_mode на время теста.
     monkeypatch.setattr(settings, "free_mode", False)
-    assert H._mode_cost("standard") == 1
+    assert H._mode_cost("standard") == 3
     assert H._mode_cost("premium") == 10
     assert H._mode_label("premium") == "💎 Премиум"
 
     class _S:
         is_admin = False
         credits = 20
-    cap = H._caption(_S(), "premium", 10)
+    cap = H._caption(_S(), "premium", 10, BILLING_CREDIT)
     assert "Премиум" in cap and "10" in cap
 
 
@@ -132,12 +209,28 @@ def test_handler_caption_free_mode(monkeypatch):
     class _S:
         is_admin = False
         credits = 0
-    cap = H._caption(_S(), "standard", 0)
+    cap = H._caption(_S(), "standard", 0, BILLING_FREE_DAILY)
     assert "бесплатно" in cap.lower()
     class _Adm:
         is_admin = True
         credits = 0
-    assert "админ" in H._caption(_Adm(), "standard", 0).lower()
+    assert "админ" in H._caption(_Adm(), "standard", 0, BILLING_ADMIN).lower()
+
+
+def test_handler_caption_freemium_credit_shows_tasks(monkeypatch):
+    """Freemium платное решение: caption в ЗАДАЧАХ, без утечки «кредитов»."""
+    from app.bot import handlers as H
+    from app.config import settings
+    monkeypatch.setattr(settings, "free_mode", True)
+    monkeypatch.setattr(settings, "standard_cost", 3)
+
+    class _S:
+        is_admin = False
+        credits = 15  # 5 задач куплено
+    cap = H._caption(_S(), "standard", 3, BILLING_CREDIT)
+    assert "задач" in cap.lower()
+    assert "кредит" not in cap.lower()  # кредиты юзеру не светим
+    assert "4" in cap  # осталось (15-3)//3 = 4 задачи
 
 
 # ─────────────────────── pipeline: роутинг режима ───────────────────────

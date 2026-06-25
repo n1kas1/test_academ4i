@@ -60,8 +60,9 @@ MSG_ADMIN_HELP = (
 # Credit-based pricing
 # ════════════════════════════════════════════════════════════════════════
 
+# title пакета — это «N задач»; цена в Stars. Кредиты — внутренняя единица, юзеру не показываем.
 _PKG_LINES = "\n".join(
-    f"• <b>{p.title}</b> — {p.credits} кредитов за {p.stars}⭐" for p in CREDIT_PACKAGES
+    f"• <b>{p.title}</b> — {p.stars}⭐" for p in CREDIT_PACKAGES
 )
 
 MSG_START_CREDITS = (
@@ -90,9 +91,8 @@ MSG_HELP_CREDITS = (
 )
 
 MSG_BUY_CREDITS_PROMPT = (
-    "💳 <b>Пакеты кредитов</b> (без срока):\n\n"
+    "💳 <b>Пакеты задач</b> (без срока, остаток не сгорает):\n\n"
     f"{_PKG_LINES}\n\n"
-    f"⚡ Стандарт = {settings.standard_cost} кредит · 💎 Премиум = {settings.premium_cost} кредитов.\n"
     "Выбери пакет ниже 👇"
 )
 
@@ -100,6 +100,13 @@ MSG_OCR_FAILED_STANDARD = (
     "😕 Не удалось разобрать условие с фото в режиме <b>Стандарт</b>.\n\n"
     "Переснимите чётче или выберите 💎 <b>Премиум</b> (распознаёт прямо с фото).\n"
     "Кредиты не списаны."
+)
+
+# Free-mode: режимов/премиума нет — не предлагаем несуществующие кнопки.
+MSG_OCR_FAILED_FREE = (
+    "😕 Не удалось разобрать условие с фото.\n\n"
+    "Переснимите чётче при хорошем свете (или кадрируйте одну задачу), "
+    "либо пришлите условие <b>текстом</b>. Решение не засчитано."
 )
 
 
@@ -130,10 +137,10 @@ def msg_balance_credits(status) -> str:
 
 
 def msg_insufficient_credits(credits: int, cost: int) -> str:
-    """Paywall: не хватает кредитов на выбранный режим."""
+    """Paywall: не хватает кредитов на выбранный режим (legacy credit-mode)."""
     return (
         f"⛔ Не хватает кредитов: нужно <b>{cost}</b>, у тебя <b>{credits}</b>.\n\n"
-        "Пополни пакетом 👇 (выбери в меню «Пакеты кредитов»)."
+        "Пополни пакетом 👇 (выбери в меню «Пакеты задач»)."
     )
 
 
@@ -162,21 +169,49 @@ MSG_HELP_FREE = (
 )
 
 
-def msg_balance_free(used: int, is_admin: bool = False) -> str:
+def msg_balance_free(used: int, credits: int = 0, is_admin: bool = False) -> str:
     if is_admin:
         return "👑 <b>Админ-аккаунт</b>."
     left = max(0, settings.free_daily_cap - used)
-    return (
-        f"Сегодня решено: <b>{used}</b>\n"
-        f"Доступно ещё: <b>{left}</b> задач\n\n"
-        "Обновление — в 00:00 МСК."
-    )
+    lines = [
+        f"Сегодня бесплатно: <b>{used}</b> из {settings.free_daily_cap}",
+        f"Осталось бесплатных: <b>{left}</b>",
+        "Обновление — в 00:00 МСК.",
+    ]
+    # Купленные задачи показываем только когда платный контур включён.
+    # Кредиты — внутренняя единица, юзеру показываем именно задачи (credits // cost).
+    if settings.free_paywall_enabled:
+        paid_tasks = credits // settings.standard_cost
+        lines += ["", f"💳 В запасе куплено: <b>{paid_tasks}</b> задач (сверх дневного лимита)"]
+        if paid_tasks == 0:
+            lines.append("Пополнить — кнопка «Пакеты задач» в меню 👇")
+    return "\n".join(lines)
 
 
 MSG_DAILY_CAP_REACHED = (
     "⏳ На сегодня хватит — лимит на сутки достигнут.\n\n"
     "Обновится в 00:00 МСК. До встречи завтра 🌙"
 )
+
+
+def msg_paywall(credits: int = 0) -> str:
+    """Дневной бесплатный лимит исчерпан, платный контур включён, купленных задач нет.
+
+    Показывается с packages_keyboard() — предлагаем купить пакет задач. `credits`
+    в freemium тут всегда < стоимости задачи (баланс кратен цене), юзеру не светим.
+    """
+    lines = [
+        f"🚀 Бесплатные <b>{settings.free_daily_cap} задач</b> на сегодня закончились.",
+        "",
+        "Хочешь решать дальше прямо сейчас — возьми пакет задач "
+        "(без срока, остаток не сгорает):",
+        "",
+        _PKG_LINES,
+        "",
+        "Или возвращайся завтра — лимит обновится в 00:00 МСК 🌙",
+        "Выбери пакет ниже 👇",
+    ]
+    return "\n".join(lines)
 
 MSG_NOT_MATH = (
     "🤔 Я решаю <b>только задачи по математике и физике</b>.\n\n"

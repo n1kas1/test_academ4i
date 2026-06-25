@@ -60,6 +60,7 @@ from app.bot.messages import (
     MSG_HELP_FREE,
     MSG_INFLIGHT,
     MSG_NOT_MATH,
+    MSG_OCR_FAILED_FREE,
     MSG_OCR_FAILED_STANDARD,
     MSG_PROCESSING,
     MSG_START_CREDITS,
@@ -71,16 +72,23 @@ from app.bot.messages import (
     msg_choose_task,
     msg_insufficient_credits,
     msg_mode_prompt,
+    msg_paywall,
 )
 from app.config import settings
 from app.core.redis import get_redis
 from app.analytics import log_event
 from app.ratelimit import (
     CreditStatus,
+    BILLING_ADMIN,
+    BILLING_CREDIT,
+    BILLING_FREE_DAILY,
+    BILLING_LIMIT,
+    BILLING_PAYWALL,
     bump_daily_used,
     check_daily_cap,
     check_rate_limit,
     consume_credits,
+    decide_free_billing,
     get_credit_status,
     get_daily_used,
     get_or_create_user,
@@ -167,13 +175,17 @@ async def menu_help(message: Message):
     await message.answer(MSG_HELP_FREE if settings.free_mode else MSG_HELP_CREDITS)
 
 
-@router.message(F.text == BTN_BUY_CREDITS)
+# Ловим и старый текст кнопки («Пакеты кредитов») — у юзеров из прошлого credit-периода
+# могла остаться персистентная клавиатура со старой подписью; без fallback тап ушёл бы
+# в handle_text → «я решаю только математику», и покупка была бы недостижима до /start.
+@router.message(F.text.in_({BTN_BUY_CREDITS, "💳 Пакеты кредитов"}))
 async def menu_buy_credits(message: Message):
-    if settings.free_mode:
-        await message.answer("✨ Бот сейчас полностью бесплатный — пакеты не нужны.")
-        return
     if is_admin(message.from_user.username):
         await message.answer("👑 У тебя безлимит как у админа — кредиты не нужны.")
+        return
+    # Промо free-mode без paywall — покупать нечего.
+    if settings.free_mode and not settings.free_paywall_enabled:
+        await message.answer("✨ Бот сейчас полностью бесплатный — пакеты не нужны.")
         return
     await message.answer(MSG_BUY_CREDITS_PROMPT, reply_markup=packages_keyboard())
 
@@ -187,8 +199,12 @@ async def _send_balance(message: Message):
     if settings.free_mode:
         adm = is_admin(user.username)
         used = 0 if adm else await get_daily_used(user.id)
+        credits = 0
+        if settings.free_paywall_enabled and not adm:
+            st = await get_credit_status(user.id, username=user.username)
+            credits = st.credits
         await message.answer(
-            msg_balance_free(used, is_admin=adm),
+            msg_balance_free(used, credits=credits, is_admin=adm),
             reply_markup=main_menu_keyboard(is_admin=adm),
         )
         return
@@ -269,14 +285,12 @@ async def _present_modes(
         await message.answer("⏱ Слишком быстро! Подожди минутку и попробуй снова.")
         return
 
-    # ── FREE MODE ── ничего не списываем, без выбора режима.
+    # ── FREE MODE ── freemium-гейт: 5/день бесплатно → дальше кредиты/paywall.
     if settings.free_mode:
-        adm = is_admin(user.username)
-        if not adm:
-            ok, _used = await check_daily_cap(user.id, settings.free_daily_cap)
-            if not ok:
-                await message.answer(MSG_DAILY_CAP_REACHED)
-                return
+        gate = await _gate_free_solve(message, user)
+        if gate is None:
+            return  # юзеру уже показан отказ/paywall
+        billing, cost, status = gate
         # Inflight-lock ставим ДО pipeline. Если юзер шлёт повторно, пока первая
         # задача в работе — отбиваем без AI-вызовов (экономия 0.5-2₽ на retry).
         if not await try_acquire_inflight(user.id):
@@ -288,8 +302,8 @@ async def _present_modes(
             processing_msg = await message.answer(MSG_PROCESSING)
             await _run_solve(
                 bot, message.chat.id, processing_msg, user,
-                file_id, is_pdf, hint, mode="standard", cost=0,
-                status=CreditStatus(is_admin=adm),
+                file_id, is_pdf, hint, mode="standard", cost=cost,
+                status=status, billing=billing,
             )
         finally:
             await release_inflight(user.id)
@@ -338,23 +352,86 @@ async def handle_document(message: Message, bot: Bot):
     await _present_modes(message, bot, doc.file_id, is_pdf, (message.caption or "").strip())
 
 
-def _caption(status, mode: str, cost: int) -> str:
-    if status.is_admin:
+def _caption(status, mode: str, cost: int, billing: str) -> str:
+    if billing == BILLING_ADMIN or status.is_admin:
         return "✅ Готово · 👑 админ"
-    if settings.free_mode:
-        return "✅ Готово · ✨ бесплатно"
-    label = _mode_label(mode)
-    left = max(0, status.credits - cost)
-    return f"✅ Готово · {label} (−{cost}). Кредитов осталось: {left}"
+    if billing == BILLING_CREDIT:
+        left = max(0, status.credits - cost)
+        if settings.free_mode:
+            # Freemium: всё в задачах (1 задача = standard_cost кр., делится нацело).
+            return f"✅ Готово · списана 1 задача. Осталось в запасе: {left // settings.standard_cost} задач"
+        # Legacy credit-mode: кредиты + режим (премиум не делится на задачи нацело).
+        return f"✅ Готово · {_mode_label(mode)} (−{cost}). Кредитов осталось: {left}"
+    # BILLING_FREE_DAILY (в т.ч. промо free-mode без paywall)
+    return "✅ Готово · ✨ бесплатно"
+
+
+async def _gate_free_solve(message: Message, user):
+    """Freemium-гейт перед решением (общий для фото и текста).
+
+    Решает, как тарифицировать запрос: бесплатно (в пределах дневного лимита),
+    за кредит (лимит исчерпан, кредиты есть) или показать отказ/paywall.
+    Возвращает (billing, cost, status) если можно решать, либо None — если юзеру
+    уже отправлен отказ (вызывающий должен просто выйти).
+    """
+    adm = is_admin(user.username)
+    ok, used = await check_daily_cap(user.id, settings.free_daily_cap, username=user.username)
+    cost = settings.standard_cost
+    credits = 0
+    if not adm and not ok:
+        # Лимит исчерпан — нужен баланс кредитов для решения paywall/charge.
+        st = await get_credit_status(user.id, username=user.username)
+        credits = st.credits
+    billing = decide_free_billing(
+        used=used, cap=settings.free_daily_cap, credits=credits,
+        paywall_enabled=settings.free_paywall_enabled, is_admin=adm, cost=cost,
+    )
+    if billing == BILLING_LIMIT:
+        await message.answer(MSG_DAILY_CAP_REACHED)
+        return None
+    if billing == BILLING_PAYWALL:
+        log_event(user.id, "paywall_shown")
+        await message.answer(msg_paywall(credits), reply_markup=packages_keyboard())
+        return None
+    pay_cost = cost if billing == BILLING_CREDIT else 0
+    return billing, pay_cost, CreditStatus(is_admin=adm, credits=credits)
+
+
+async def _charge_after_success(user, billing: str, cost: int) -> None:
+    """Списать «стоимость» одного успешного решения по выбранному биллингу.
+
+    credit → списываем кредиты; free_daily → бампаем дневной счётчик;
+    admin → ничего. Вызывается ТОЛЬКО после успешной доставки.
+
+    НИКОГДА не бросает наружу: решение уже доставлено, и сбой списания не должен
+    маскироваться под MSG_ERROR поверх присланного PDF. Сбой логируем (revenue-leak
+    для ручной сверки), но юзеру отдаём успешный результат.
+    """
+    try:
+        if billing == BILLING_CREDIT:
+            ok = await consume_credits(user.id, cost, username=user.username)
+            if not ok:
+                logger.warning(
+                    f"charge desync: delivered but consume_credits=False "
+                    f"user={user.id} cost={cost} (баланс упал между гейтом и списанием)"
+                )
+        elif billing == BILLING_FREE_DAILY:
+            await bump_daily_used(user.id, username=user.username)
+    except Exception as e:
+        logger.warning(
+            f"_charge_after_success failed (non-fatal, solve delivered) "
+            f"user={user.id} billing={billing}: {type(e).__name__}: {e}"
+        )
 
 
 async def _run_solve(
     bot: Bot, chat_id: int, processing_msg: Message, user,
-    file_id: str, is_pdf: bool, hint: str, mode: str, cost: int, status,
+    file_id: str, is_pdf: bool, hint: str, mode: str, cost: int, status, billing: str,
 ) -> None:
-    """Скачать, решить выбранным режимом, доставить, списать кредиты.
+    """Скачать, решить выбранным режимом, доставить, списать по billing.
 
     Списание — только после успешной доставки. needs_choice/ocr_failed не списывают.
+    `billing` — один из BILLING_* (credit→кредиты, free_daily→дневной счётчик, admin→ничего).
     """
     try:
         image_bytes = await _download_image(bot, file_id, is_pdf)
@@ -391,24 +468,23 @@ async def _run_solve(
             )
             return
 
-        # Standard не смог распознать условие → кредиты не списываем.
+        # OCR не распознал условие → ничего не списываем. В free-mode нет режимов/
+        # премиума — показываем текст без предложения несуществующих кнопок.
         if result.get("ocr_failed"):
+            ocr_msg = MSG_OCR_FAILED_FREE if settings.free_mode else MSG_OCR_FAILED_STANDARD
             try:
-                await processing_msg.edit_text(MSG_OCR_FAILED_STANDARD)
+                await processing_msg.edit_text(ocr_msg)
             except Exception:
-                await bot.send_message(chat_id, MSG_OCR_FAILED_STANDARD)
+                await bot.send_message(chat_id, ocr_msg)
             return
 
         await _send_solution_result(
             bot, chat_id, processing_msg, result,
-            caption=_caption(status, mode, cost),
+            caption=_caption(status, mode, cost, billing),
             image_ref={"file_id": file_id, "is_pdf": is_pdf, "hint": hint, "mode": mode},
             allow_resolve=True,
         )
-        if settings.free_mode:
-            await bump_daily_used(user.id, username=user.username)
-        else:
-            await consume_credits(user.id, cost, username=user.username)
+        await _charge_after_success(user, billing, cost)
         log_event(user.id, "solve")
 
     except _LLM_TIMEOUT_EXCS as e:
@@ -454,15 +530,26 @@ async def handle_mode(callback: CallbackQuery, bot: Bot):
     data = json.loads(raw)
 
     user = callback.from_user
-    cost = _mode_cost(mode)
-    status = await get_credit_status(user.id, username=user.username)
-    if not status.can_afford(cost):
-        log_event(user.id, "paywall_shown")
-        await callback.message.answer(
-            msg_insufficient_credits(status.credits, cost),
-            reply_markup=packages_keyboard(),
-        )
-        return
+    # Free-mode: callback мог прийти по «стейл» pend-токену после флипа флага —
+    # тарифицируем по freemium-гейту, а не по credit-балансу (иначе free-юзер
+    # получил бы «не хватает кредитов» вместо бесплатного решения). Credit-mode —
+    # как раньше: проверка баланса.
+    if settings.free_mode:
+        gate = await _gate_free_solve(callback.message, user)
+        if gate is None:
+            return
+        billing, cost, status = gate
+    else:
+        cost = _mode_cost(mode)
+        status = await get_credit_status(user.id, username=user.username)
+        if not status.can_afford(cost):
+            log_event(user.id, "paywall_shown")
+            await callback.message.answer(
+                msg_insufficient_credits(status.credits, cost),
+                reply_markup=packages_keyboard(),
+            )
+            return
+        billing = BILLING_ADMIN if status.is_admin else BILLING_CREDIT
 
     if not await check_rate_limit(user.id):
         await callback.message.answer("⏱ Слишком быстро, подожди минутку.")
@@ -485,7 +572,8 @@ async def handle_mode(callback: CallbackQuery, bot: Bot):
     try:
         await _run_solve(
             bot, callback.message.chat.id, processing_msg, user,
-            data["file_id"], data.get("is_pdf", False), data.get("hint", ""), mode, cost, status,
+            data["file_id"], data.get("is_pdf", False), data.get("hint", ""),
+            mode, cost, status, billing,
         )
     finally:
         await release_inflight(user.id)
@@ -515,7 +603,9 @@ async def handle_pick_task(callback: CallbackQuery, bot: Bot):
     task_ids = data.get("task_ids", [])
     file_id = data.get("file_id")
     is_pdf = data.get("is_pdf", False)
-    mode = data.get("mode", "premium")
+    # Дефолт standard (а не premium) — защитно: в free-mode премиума нет, а токен
+    # всегда пишется с "mode" (см. _run_solve), так что дефолт — лишь подстраховка.
+    mode = data.get("mode", "standard")
 
     try:
         idx = int(idx_str)
@@ -527,15 +617,23 @@ async def handle_pick_task(callback: CallbackQuery, bot: Bot):
     chosen = task_ids[idx]
 
     user = callback.from_user
-    cost = _mode_cost(mode)
-    status = await get_credit_status(user.id, username=user.username)
-    if not status.can_afford(cost):
-        log_event(user.id, "paywall_shown")
-        await callback.message.answer(
-            msg_insufficient_credits(status.credits, cost),
-            reply_markup=packages_keyboard(),
-        )
-        return
+    # Free-mode: freemium-гейт (5/день → кредиты/paywall). Credit-mode: баланс кредитов.
+    if settings.free_mode:
+        gate = await _gate_free_solve(callback.message, user)
+        if gate is None:
+            return
+        billing, cost, status = gate
+    else:
+        cost = _mode_cost(mode)
+        status = await get_credit_status(user.id, username=user.username)
+        if not status.can_afford(cost):
+            log_event(user.id, "paywall_shown")
+            await callback.message.answer(
+                msg_insufficient_credits(status.credits, cost),
+                reply_markup=packages_keyboard(),
+            )
+            return
+        billing = BILLING_ADMIN if status.is_admin else BILLING_CREDIT
     if not await check_rate_limit(user.id):
         await callback.message.answer("⏱ Слишком быстро, подожди минутку.")
         return
@@ -557,7 +655,7 @@ async def handle_pick_task(callback: CallbackQuery, bot: Bot):
     try:
         await _run_solve(
             bot, callback.message.chat.id, processing_msg, user,
-            file_id, is_pdf, hint, mode, cost, status,
+            file_id, is_pdf, hint, mode, cost, status, billing,
         )
     finally:
         await release_inflight(user.id)
@@ -722,19 +820,20 @@ async def handle_text(message: Message, bot: Bot):
         await message.answer("⏱ Слишком быстро! Подожди минутку.")
         return
 
-    adm = is_admin(user.username)
-    if not adm:
-        ok, _used = await check_daily_cap(user.id, settings.free_daily_cap)
-        if not ok:
-            await message.answer(MSG_DAILY_CAP_REACHED)
-            return
-
-    # Гейт темы (Haiku) — отсекаем не-математику/физику.
+    # Гейт темы (Haiku) — отсекаем не-математику/физику ДО квота-гейта: иначе
+    # на «привет»/болтовню юзер получал бы paywall/«приходи завтра» (и ложный
+    # paywall_shown в аналитике) вместо MSG_NOT_MATH. Квоту/оплату трогаем только
+    # для реальных задач.
     if settings.topic_gate_enabled:
         is_math = await is_math_or_physics(text)
         if not is_math:
             await message.answer(MSG_NOT_MATH)
             return
+
+    gate = await _gate_free_solve(message, user)
+    if gate is None:
+        return  # юзеру уже показан отказ/paywall
+    billing, cost, status = gate
 
     # Inflight-lock: см. _present_modes. Особенно критично для текстового пути —
     # юзер может вбивать одну задачу 5 раз подряд за минуту.
@@ -759,10 +858,10 @@ async def handle_text(message: Message, bot: Bot):
             return
         await _send_solution_result(
             bot, message.chat.id, processing_msg, result,
-            caption=_caption(CreditStatus(is_admin=adm), "standard", 0),
+            caption=_caption(status, "standard", cost, billing),
             image_ref=None, allow_resolve=False,  # для text-input «перерешать» пока не делаем
         )
-        await bump_daily_used(user.id, username=user.username)
+        await _charge_after_success(user, billing, cost)
         log_event(user.id, "solve")
     except _LLM_TIMEOUT_EXCS as e:
         # Daily_used не списываем — провайдер не ответил.

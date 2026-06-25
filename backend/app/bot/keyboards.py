@@ -9,29 +9,30 @@ from aiogram.types import (
 from app.config import settings, CREDIT_PACKAGES
 
 # === Тексты кнопок главного меню ===
-BTN_BUY_CREDITS = "💳 Пакеты кредитов"
+BTN_BUY_CREDITS = "💳 Пакеты задач"
 BTN_BALANCE = "📊 Мой баланс"
 BTN_HELP = "ℹ️ Помощь"
 
 
 def main_menu_keyboard(is_premium: bool = False, is_admin: bool = False) -> ReplyKeyboardMarkup:
-    """Главное меню (credit-модель). Админ → без кнопки покупки.
+    """Главное меню. Кнопка покупки видна, когда платный контур активен
+    (credit-mode ИЛИ free-mode с включённым paywall) и юзер не админ.
 
     Параметр is_premium сохранён для совместимости вызовов, в credit-модели не влияет.
     """
-    # Free-mode и админ — без кнопки покупки.
-    if is_admin or settings.free_mode:
-        keyboard = [[KeyboardButton(text=BTN_BALANCE), KeyboardButton(text=BTN_HELP)]]
-        if is_admin:
-            placeholder = "📸 Кинь фото задачи (админ — безлимит)"
-        else:
-            placeholder = "📸 Кинь фото или ✍️ напиши условие"
-    else:
+    show_buy = (not is_admin) and (not settings.free_mode or settings.free_paywall_enabled)
+    if show_buy:
         keyboard = [
             [KeyboardButton(text=BTN_BUY_CREDITS)],
             [KeyboardButton(text=BTN_BALANCE), KeyboardButton(text=BTN_HELP)],
         ]
-        placeholder = "📸 Кинь фото задачи или выбери из меню"
+        placeholder = "📸 Кинь фото / ✍️ напиши условие или выбери из меню"
+    else:
+        keyboard = [[KeyboardButton(text=BTN_BALANCE), KeyboardButton(text=BTN_HELP)]]
+        placeholder = (
+            "📸 Кинь фото задачи (админ — безлимит)" if is_admin
+            else "📸 Кинь фото или ✍️ напиши условие"
+        )
 
     return ReplyKeyboardMarkup(
         keyboard=keyboard,
@@ -42,10 +43,10 @@ def main_menu_keyboard(is_premium: bool = False, is_admin: bool = False) -> Repl
 
 
 def packages_keyboard() -> InlineKeyboardMarkup:
-    """Inline-выбор пакета кредитов (callback buy:<key>)."""
+    """Inline-выбор пакета задач (callback buy:<key>). Кнопка — «N задач · M⭐»."""
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
-            text=f"{p.title} — {p.credits} кредитов · {p.stars}⭐",
+            text=f"{p.title} · {p.stars}⭐",
             callback_data=f"buy:{p.key}",
         )]
         for p in CREDIT_PACKAGES

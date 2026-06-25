@@ -110,9 +110,12 @@ class Settings(BaseSettings):
 
     # === Credit-based pricing (новая модель) ===
     # Вес режимов — сколько кредитов списывается за одно решение.
-    standard_cost: int = 1      # credit-mode standard; solver роутится по free_mode_solver (default Gemini)
-    premium_cost: int = 10      # Sonnet 4.6 + extended thinking (vision)
-    trial_credits: int = 5      # начисляется новому юзеру при первом /start
+    standard_cost: int = 3      # кредитов за одно решение (1 задача = 3 кредита); solver роутится по free_mode_solver (default Gemini)
+    premium_cost: int = 10      # Sonnet 4.6 + extended thinking (vision) — пока не используется, ratio пересчитаем при возврате премиума
+    # Бонус новому юзеру при создании. В freemium-модели 0: каждому даётся 5/день
+    # бесплатно (free_daily_cap), дальше платно — без разового бонуса сверху.
+    # Можно вернуть бонус через .env (TRIAL_CREDITS=5), напр. для промо-акции.
+    trial_credits: int = 0
 
     # === Free-mode (временная промо-модель: всё бесплатно, только DeepSeek) ===
     # Включи `free_mode=True` чтобы выключить весь paywall: фото/текст идут сразу
@@ -120,7 +123,12 @@ class Settings(BaseSettings):
     # `free_mode=False` → credit-pricing активен (выбор режима, списания, пакеты).
     # Daily cap per user (Redis-based, UTC-сутки) — защита от абьюза без paywall.
     free_mode: bool = True
-    free_daily_cap: int = 30
+    free_daily_cap: int = 5   # бесплатных решений/сутки (freemium). Дальше — paywall (если включён тумблер).
+    # Freemium-тумблер: при free_mode=True и free_paywall_enabled=True исчерпание
+    # дневного лимита (free_daily_cap) НЕ блокирует юзера, а показывает paywall —
+    # дальше решаем за кредиты (1 кредит = 1 задача). False (дефолт) → промо-режим
+    # как раньше («приходи завтра»). Управляется через .env без отката кода.
+    free_paywall_enabled: bool = False
     # Принимаем только математику/физику. Haiku-гейт классифицирует входящий текст
     # (для фото — после OCR). Используем settings.ocr_model (Haiku).
     topic_gate_enabled: bool = True
@@ -156,12 +164,14 @@ class CreditPackage:
     payload: str    # invoice payload (идемпотентность платежа)
 
 
+# Пакеты: title — сколько ЗАДАЧ получает юзер, credits = задачи × standard_cost (3).
+# Цена в Stars фиксирована (одобрена пользователем); кредиты — внутренняя единица.
 CREDIT_PACKAGES: list[CreditPackage] = [
-    CreditPackage("sok",      "Sok",      10,  79,   "academ4i_credits_sok"),
-    CreditPackage("mini",     "Mini",     25,  149,  "academ4i_credits_mini"),
-    CreditPackage("standard", "Standard", 75,  399,  "academ4i_credits_standard"),
-    CreditPackage("large",    "Large",    200, 899,  "academ4i_credits_large"),
-    CreditPackage("mega",     "Mega",     500, 1990, "academ4i_credits_mega"),
+    CreditPackage("p5",   "5 задач",   15,  59,   "academ4i_credits_p5"),
+    CreditPackage("p15",  "15 задач",  45,  149,  "academ4i_credits_p15"),
+    CreditPackage("p40",  "40 задач",  120, 349,  "academ4i_credits_p40"),
+    CreditPackage("p100", "100 задач", 300, 749,  "academ4i_credits_p100"),
+    CreditPackage("p300", "300 задач", 900, 1990, "academ4i_credits_p300"),
 ]
 
 PACKAGES_BY_PAYLOAD: dict[str, CreditPackage] = {p.payload: p for p in CREDIT_PACKAGES}

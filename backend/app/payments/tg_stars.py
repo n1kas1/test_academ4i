@@ -24,18 +24,17 @@ _PACKAGES_BY_KEY: dict[str, CreditPackage] = {p.key: p for p in PACKAGES_BY_PAYL
 
 
 async def send_credits_invoice(bot: Bot, chat_id: int, pkg: CreditPackage) -> None:
-    """Выставить счёт на пакет кредитов."""
+    """Выставить счёт на пакет задач. pkg.title — это «N задач» (юзеру показываем задачи)."""
     await bot.send_invoice(
         chat_id=chat_id,
-        title=f"Academ4I — {pkg.title} ({pkg.credits} кредитов)",
+        title=f"Academ4I — {pkg.title}",
         description=(
-            f"{pkg.credits} кредитов без срока. "
-            f"Стандарт — {settings.standard_cost} кредит/задача, "
-            f"Премиум — {settings.premium_cost} кредитов/задача."
+            f"Пакет «{pkg.title}» без срока. Решение задачи по математике/физике "
+            "пошагово в PDF + LaTeX. Остаток не сгорает."
         ),
         payload=pkg.payload,
         currency="XTR",
-        prices=[LabeledPrice(label=f"{pkg.credits} кредитов", amount=pkg.stars)],
+        prices=[LabeledPrice(label=pkg.title, amount=pkg.stars)],
     )
 
 
@@ -119,9 +118,11 @@ async def on_successful_payment(message: Message):
         )
         return
 
+    tasks_total = (new_credits or 0) // settings.standard_cost
     await message.answer(
-        f"✅ <b>Пакет {pkg.title} куплен!</b>\n\n"
-        f"Начислено <b>{pkg.credits}</b> кредитов. Баланс: <b>{new_credits}</b> (без срока).\n\n"
+        f"✅ <b>Пакет «{pkg.title}» куплен!</b>\n\n"
+        f"Теперь доступно ещё <b>~{tasks_total}</b> задач сверх дневного лимита "
+        "(без срока, остаток не сгорает).\n\n"
         f"Кидай задачи 🎓",
         reply_markup=main_menu_keyboard(is_admin=is_admin(message.from_user.username)),
     )

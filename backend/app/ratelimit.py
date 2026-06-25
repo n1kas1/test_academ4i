@@ -77,6 +77,41 @@ async def bump_daily_used(telegram_id: int, username: Optional[str] = None) -> i
     return n
 
 
+# Исходы биллинга одного решения в free-mode (как тратить «за что считать»):
+BILLING_ADMIN = "admin"          # админ — безлимит, ничего не списываем
+BILLING_FREE_DAILY = "free_daily"  # в пределах дневного лимита — бесплатно (bump счётчика)
+BILLING_CREDIT = "credit"        # лимит исчерпан, есть кредиты — списываем 1 кредит
+BILLING_PAYWALL = "paywall"      # лимит исчерпан, кредитов нет — показать покупку
+BILLING_LIMIT = "limit"          # лимит исчерпан, paywall выключен — «приходи завтра»
+
+
+def decide_free_billing(
+    used: int,
+    cap: int,
+    credits: int,
+    *,
+    paywall_enabled: bool,
+    is_admin: bool,
+    cost: int,
+) -> str:
+    """Чистое решение: как тарифицировать ОЧЕРЕДНОЕ решение в free-mode.
+
+    Без I/O — вся логика freemium в одном тестируемом месте. Возвращает один из
+    BILLING_* . `used` — сколько решений уже сделано сегодня (до текущего),
+    `cap` — дневной бесплатный лимит, `cost` — цена платного решения в кредитах.
+    """
+    if is_admin:
+        return BILLING_ADMIN
+    if used < cap:
+        return BILLING_FREE_DAILY
+    # Дневной бесплатный лимит исчерпан.
+    if not paywall_enabled:
+        return BILLING_LIMIT          # промо-режим: блокируем до завтра
+    if credits >= cost:
+        return BILLING_CREDIT         # есть кредиты — решаем платно
+    return BILLING_PAYWALL            # кредитов нет — предлагаем купить
+
+
 # === Per-user inflight lock (защита кошелька от ретраев юзера) ===
 #
 # Кейс: юзер шлёт задачу, не получает ответ за минуту (provider lag), шлёт
@@ -84,10 +119,15 @@ async def bump_daily_used(telegram_id: int, username: Optional[str] = None) -> i
 # Каждый из них тратит токены даже при зависании ответа. Сейчас 5 ретраев = 5×
 # оплата. Лок per-user не пускает второй pipeline пока первый не вернулся.
 #
-# TTL подобран под worst-case: 90с DeepSeek-таймаут (см. ai/deepseek.py) + 30с
-# на render-цепочку и доставку. По завершении вызывается release_inflight()
-# в finally — лок снимается сразу.
-INFLIGHT_LOCK_TTL_SEC = 120
+# TTL должен ПРЕВЫШАТЬ реальный worst-case одного solve, иначе лок протухает
+# посреди обработки → ретрай юзера стартует второй pipeline → ДВОЙНОЕ списание
+# (credit/daily) + двойная оплата провайдеру. Worst-case фото-пути: OCR (Sonnet,
+# SDK-таймаут) + Gemini 120с + цепочка _render_with_autofix (pdflatex×N + _solver_fix +
+# _solver_plain). По нормальному завершению release_inflight() в finally снимает лок
+# сразу, так что высокий TTL влияет только как backstop при краше процесса.
+# СЛЕДУЕТ (follow-up): ограничить весь solve общим asyncio.timeout < этого TTL и
+# задать явный таймаут OCR (сейчас дефолт SDK ~600с) — тогда инвариант жёсткий.
+INFLIGHT_LOCK_TTL_SEC = 300
 
 
 async def try_acquire_inflight(telegram_id: int) -> bool:
@@ -138,7 +178,8 @@ async def get_or_create_user(
         stmt = select(User).where(User.telegram_id == telegram_id)
         user = (await session.execute(stmt)).scalar_one_or_none()
         if user is None:
-            # Новому юзеру — trial-кредиты (один раз, при создании).
+            # Новому юзеру — trial-кредиты (один раз, при создании). В freemium
+            # trial_credits=0 (см. config): бонуса нет, у всех 5/день бесплатно.
             user = User(
                 telegram_id=telegram_id,
                 username=username,
@@ -150,7 +191,8 @@ async def get_or_create_user(
             session.add(user)
             await session.commit()
             await session.refresh(user)
-            logger.info(f"New user: {telegram_id} @{username} (trial +{settings.trial_credits} credits)")
+            trial_note = f" (trial +{settings.trial_credits} credits)" if settings.trial_credits else ""
+            logger.info(f"New user: {telegram_id} @{username}{trial_note}")
         else:
             changed = False
             if username and user.username != username:
