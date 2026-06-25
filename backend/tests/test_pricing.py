@@ -25,7 +25,7 @@ def test_package_catalog():
     assert len(CREDIT_PACKAGES) == 5
     by_key = {p.key: (p.credits, p.stars) for p in CREDIT_PACKAGES}
     assert by_key == {
-        "p5":   (15,  15),
+        "p10":  (30,  29),
         "p15":  (45,  39),
         "p40":  (120, 89),
         "p100": (300, 199),

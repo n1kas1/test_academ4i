@@ -167,7 +167,7 @@ class CreditPackage:
 # Пакеты: title — сколько ЗАДАЧ получает юзер, credits = задачи × standard_cost (3).
 # Цена в Stars фиксирована (одобрена пользователем); кредиты — внутренняя единица.
 CREDIT_PACKAGES: list[CreditPackage] = [
-    CreditPackage("p5",   "5 задач",   15,  15,   "academ4i_credits_p5"),
+    CreditPackage("p10",  "10 задач",  30,  29,   "academ4i_credits_p10"),
     CreditPackage("p15",  "15 задач",  45,  39,   "academ4i_credits_p15"),
     CreditPackage("p40",  "40 задач",  120, 89,   "academ4i_credits_p40"),
     CreditPackage("p100", "100 задач", 300, 199,  "academ4i_credits_p100"),
